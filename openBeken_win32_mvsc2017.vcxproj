@@ -206,6 +206,7 @@
     <ClCompile Include="src\driver\drv_battery.c" />
     <ClCompile Include="src\driver\drv_bkPartitions.c" />
     <ClCompile Include="src\driver\drv_bl0937.c" />
+    <ClCompile Include="src\driver\drv_bl0937_SCAN.c" />
     <ClCompile Include="src\driver\drv_bl0942.c" />
     <ClCompile Include="src\driver\drv_bl_shared.c" />
     <ClCompile Include="src\driver\drv_bp1658cj.c" />
@@ -961,6 +962,7 @@
     <ClInclude Include="libraries\berry\src\be_vm.h" />
     <ClInclude Include="src\base64\base64.h" />
     <ClInclude Include="src\driver\drv_bl0937.h" />
+    <ClInclude Include="src\driver\drv_bl0937_SCAN.h" />
     <ClInclude Include="src\driver\drv_bl0942.h" />
     <ClInclude Include="src\driver\drv_cht8305.h" />
     <ClInclude Include="src\driver\drv_cse7766.h" />

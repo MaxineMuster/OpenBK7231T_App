@@ -15,6 +15,7 @@
 #include "../new_cfg.h"
 #include "../new_pins.h"
 #include "drv_bl_shared.h"
+#include "drv_bl0937_scan.h"
 #include "drv_pwrCal.h"
 #include "drv_uart.h"
 
@@ -128,6 +129,8 @@ void BL0937_Init(void)
 	//cmddetail:"examples":""}
 	CMD_RegisterCommand("PowerMax", BL0937_PowerMax, NULL);
 
+	BL0937Scan_Init();
+
 	BL0937_Init_Pins();
 }
 
@@ -139,6 +142,13 @@ void BL0937_RunEverySecond(void)
 	bool bNeedRestart;
 	portTickType ticksElapsed;
 	portTickType xPassedTicks;
+
+	// pin finder owns the pins while it runs
+	if(BL0937Scan_IsActive())
+	{
+		BL0937Scan_RunEverySecond();
+		return;
+	}
 
 	bNeedRestart = false;
 	if(g_invertSEL)

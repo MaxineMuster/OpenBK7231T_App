@@ -2,3 +2,4 @@
 
 void BL0937_Init(void);
 void BL0937_RunEverySecond(void);
+void BL0937_Init_Pins(void);

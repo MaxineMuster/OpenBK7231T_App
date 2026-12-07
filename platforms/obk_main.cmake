@@ -64,6 +64,7 @@ set(OBKM_SRC
 	${OBK_SRCS}driver/drv_aht2x.c
 	${OBK_SRCS}driver/drv_battery.c
 	${OBK_SRCS}driver/drv_bl0937.c
+	${OBK_SRCS}driver/drv_bl0937_scan.c
 	${OBK_SRCS}driver/drv_bl0942.c
 	${OBK_SRCS}driver/drv_bl0939.c
 	${OBK_SRCS}driver/drv_bl_shared.c
