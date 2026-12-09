@@ -1,14 +1,23 @@
 // BL0937 pin finder for OpenBeken
 //
-// Phase 1: all free pins (role == None) become inputs with pull-up and interrupt.
-//          Pins that show regular pulses are CF / CF1 candidates.
-// Phase 2: every remaining free pin is driven LOW and then HIGH as a SEL candidate.
-//          If the pulse rate of exactly one pulse pin changes strongly, that
-//          pin is CF1 and the driven pin is SEL. The pulse pin that stays
-//          constant is CF.
+// Phase 1 (5 s):  all free pins (role == None) are inputs with pull-up and interrupt.
+//                 Pins with regular pulses are CF / CF1 (never driven).
+//                 Pins with other edges are "noisy": an open SEL input (internal pull-down
+//                 in the BL0937 against the MCU pull-up) floats in the switching range.
+// Pull test (1 s): every other pin is read with pull-up and then with pull-down.
+//                 Only pins that follow the pulls (or are noisy with pull-up and LOW with
+//                 pull-down) may be driven. Pins held by an output are never driven.
+//                 'force' skips this check (behaviour of the first version).
+// Baseline (1 s): CF1 rate with all candidates at pull-down (= SEL LOW, not driven).
+// Phase 2:        a group of candidates is driven HIGH (the only time pins are driven),
+//                 then released to pull-down. If the CF1 rate changes, SEL is in the group.
+//                 Noisy pins are tested one by one first, then divide and conquer for the
+//                 rest: a negative left half means the right half contains SEL (no test).
+//                 A negative test also refreshes the baseline (follows load drift).
+// Confirm (4 s):  the single SEL hit is driven HIGH and released again, both must match.
 //
 // Needs mains on the BL0937 and a load of at least ~40 W during the scan.
-// The scan is non-blocking: one step per call of BL0937Scan_RunEverySecond().
+// Non-blocking: one step per call of BL0937Scan_RunEverySecond().
 
 #include "drv_bl0937_scan.h"
 #include "../obk_config.h"
@@ -25,301 +34,466 @@
 #include "../new_pins.h"
 #include "drv_bl0937.h"
 
-#define SCAN_MAX_PULSE      8
-#define SCAN_P1_SECONDS     6      // length of phase 1
-#define SCAN_P1_MIN_COUNT   3      // min. edges in phase 1 to count as a pulse pin
-#define SCAN_P1_MAX_HZ      20000  // faster than this is considered noise
-#define SCAN_CHANGE_MIN_HZ  5.0f   // CF1 must reach at least this in one SEL state
-#define SCAN_CHANGE_RATIO   3.0f   // and be at least this much higher than in the other
+#define SCAN_P1_SECONDS   5       // length of phase 1
+#define SCAN_MIN_EDGES    3       // min. edges in phase 1 to count as a pulse pin
+#define SCAN_MAX_DHZ      200000  // 20 kHz (rates are in 0.1 Hz): faster is noise
+#define SCAN_CHG_MIN_DHZ  50      // CF1 must reach at least 5 Hz in one SEL state
+#define SCAN_CHG_RATIO    3       // and be at least this much higher than in the other
+#define SCAN_READS        32      // digital reads per pin and pull state
+#define SCAN_PD_EDGES     2       // max. edges with pull-down (switching edge allowed)
+#define SCAN_STACK        80      // 64 noisy singles + split depth
+
+#define PM(i)     ((uint64_t)1 << (i))
+#define F_LEFT    1   // left half of a split, its sibling is on the stack below it
+#define F_KNOWN   2   // contains SEL for sure (parent positive, sibling negative)
+#define F_INV     4   // SEL inverted (valid with F_KNOWN)
+
+#define LOGI(...) addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, __VA_ARGS__)
+#define PNAME(p)  HAL_PIN_GetPinNameAlias(p)
 
 typedef enum {
-	SC_IDLE = 0,
-	SC_P1,
-	SC_P2_NEXT,
-	SC_P2_LO_SETTLE,
-	SC_P2_LO_MEASURE,
-	SC_P2_HI_SETTLE,
-	SC_P2_HI_MEASURE
+	SC_IDLE = 0, SC_P1, SC_PULL, SC_BASE,
+	SC_HI_SETTLE, SC_HI_MEAS,
+	SC_CF_HI_SETTLE, SC_CF_HI_MEAS, SC_CF_LO_SETTLE, SC_CF_LO_MEAS
 } scState_t;
+typedef struct { uint64_t m; int8_t cf1; uint8_t flags; } scEntry_t;
 
-static volatile uint32_t g_cnt[PLATFORM_GPIO_MAX];
-static uint32_t g_snap[PLATFORM_GPIO_MAX];
-static scState_t g_state = SC_IDLE;
-static uint64_t g_excl = 0;
-static int g_ticks;
-static portTickType g_stamp;
-
-static int g_cand[PLATFORM_GPIO_MAX];
-static int g_ncand;
-static int g_pulse[SCAN_MAX_PULSE];
-static float g_pulseHz[SCAN_MAX_PULSE];
-static int g_npulse;
-static int g_selPos;   // position in g_cand during phase 2
-static int g_curSel;   // pin currently driven as SEL candidate
-static float g_loHz[SCAN_MAX_PULSE];
-
-static int g_hitSel[SCAN_MAX_PULSE];
-static int g_hitCf1[SCAN_MAX_PULSE];
-static int g_hitInv[SCAN_MAX_PULSE];
-static int g_nhits;
-
-static int g_resValid = 0;
-static int g_resSel, g_resCf1, g_resCf, g_resInv;
+static volatile uint32_t s_cnt[PLATFORM_GPIO_MAX]; // free running, written by the ISR only
+static uint32_t s_last[PLATFORM_GPIO_MAX];         // counter value at window start
+static uint32_t s_rate[PLATFORM_GPIO_MAX];         // rate of the last window, 0.1 Hz
+static uint32_t s_base[PLATFORM_GPIO_MAX];         // rate with all candidates at pull-down
+static uint32_t s_p1Edges[PLATFORM_GPIO_MAX];      // edges in phase 1 (pull-up)
+static uint32_t s_pdRef[PLATFORM_GPIO_MAX];        // counter right after switching to pull-down
+static uint8_t s_upHi[PLATFORM_GPIO_MAX];          // HIGH reads of SCAN_READS with pull-up
+static scState_t s_state = SC_IDLE;
+static portTickType s_stamp;
+static int s_ticks;
+static int s_force;
+static uint64_t s_excl, s_cand, s_pulse, s_noisy, s_drive, s_test;
+static uint8_t s_testFlags;
+static scEntry_t s_stack[SCAN_STACK];
+static int s_sp;
+static int s_nhits, s_hitSel, s_hitCf1, s_hitInv;
+static int s_resValid, s_resSel, s_resCf1, s_resCf, s_resInv;
 
 static void Scan_Isr(int pin)
 {
 	if(pin >= 0 && pin < PLATFORM_GPIO_MAX)
-		g_cnt[pin]++;
+		s_cnt[pin]++;
 }
 
+#if PLATFORM_LN882H || PLATFORM_LN8825
 static void Scan_NoopIsr(int pin)
 {
 	(void)pin;
 }
+#endif
+
+static int Scan_Count(uint64_t m)
+{
+	int n = 0;
+	for(; m; m &= m - 1)
+		n++;
+	return n;
+}
+
+static int Scan_First(uint64_t m)
+{
+	int i = 0;
+	while(!(m & PM(i)))
+		i++;
+	return i;
+}
 
 static int Scan_IsCandidate(int i)
 {
-	if(i < 0 || i >= PLATFORM_GPIO_MAX)
-		return 0;
-	if(g_excl & ((uint64_t)1 << i))
-		return 0;
-	// everything configured in the pin config (relay, LED, button, UART roles, ...) is left alone
-	if(PIN_GetPinRoleForPinIndex(i) != IOR_None)
+	if((s_excl & PM(i)) || PIN_GetPinRoleForPinIndex(i) != IOR_None)
 		return 0;
 #if PLATFORM_LN882H || PLATFORM_LN8825
-	// QSPI flash pins, touching them can crash the chip
-	if(i > 12 && i < 19)
+	if(i > 12 && i < 19) // QSPI flash pins, touching them can crash the chip
 		return 0;
 #endif
 	return 1;
 }
 
-// copies and resets all counters, returns the length of the window in seconds
-static float Scan_Window(void)
+// closes the current window: s_rate[] = rates (0.1 Hz) since the last call.
+// Counters are never reset, so no ISR edge can be lost.
+static void Scan_Window(void)
 {
 	portTickType now = xTaskGetTickCount();
-	float sec = (float)(now - g_stamp) * (float)portTICK_PERIOD_MS / 1000.0f;
+	uint32_t ms = (uint32_t)(now - s_stamp) * portTICK_PERIOD_MS;
 	int i;
-	g_stamp = now;
+	if(ms < 100)
+		ms = 100;
+	s_stamp = now;
 	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
-		g_snap[i] = g_cnt[i];
-		g_cnt[i] = 0;
+		uint32_t c = s_cnt[i];
+		s_rate[i] = (uint32_t)((uint64_t)(c - s_last[i]) * 10000u / ms);
+		s_last[i] = c;
 	}
-	if(sec < 0.1f)
-		sec = 0.1f;
-	return sec;
 }
 
-static void Scan_ReleasePins(void)
+// strong change of a CF1 rate between the two SEL states
+static int Scan_Changed(uint32_t a, uint32_t b)
+{
+	uint32_t big = a > b ? a : b, small = a > b ? b : a;
+	return big >= SCAN_CHG_MIN_DHZ && big > SCAN_CHG_RATIO * (small + 10);
+}
+
+static void Scan_Detach(int i)
+{
+#if PLATFORM_LN882H || PLATFORM_LN8825
+	// HAL_DetachInterrupt() there only clears the handler and not the pending IRQ flag,
+	// so a harmless handler stays attached instead
+	HAL_AttachInterrupt(i, INTERRUPT_FALLING, Scan_NoopIsr);
+#else
+	HAL_DetachInterrupt(i);
+#endif
+}
+
+// HIGH = driven, otherwise released to pull-down (= SEL LOW without driving)
+static void Scan_SetGroup(uint64_t m, int high)
 {
 	int i;
-	for(i = 0; i < g_ncand; i++)
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
-		int p = g_cand[i];
-		HAL_PIN_Setup_Input_Pullup(p);
-#if PLATFORM_LN882H || PLATFORM_LN8825
-		// HAL_DetachInterrupt() there only clears the handler and not the pending IRQ flag,
-		// so a harmless handler stays attached instead
-		HAL_AttachInterrupt(p, INTERRUPT_FALLING, Scan_NoopIsr);
-#else
-		HAL_DetachInterrupt(p);
-#endif
+		if(!(m & PM(i)))
+			continue;
+		if(high)
+			HAL_PIN_Setup_Output_Initial(i, 1); // no short LOW glitch before HIGH
+		else
+			HAL_PIN_Setup_Input_Pulldown(i);
 	}
 }
 
-static void Scan_Finish(void)
+// pulse pins back to pull-up input, all others to pull-down (stops a floating SEL from
+// toggling), interrupts off
+static void Scan_ReleaseAll(void)
 {
-	int k, j;
-	char buf[160];
-
-	Scan_ReleasePins();
-	g_resValid = 0;
-
-	if(g_nhits == 1)
+	int i;
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
-		int cfCount = 0, cf = -1;
-		for(k = 0; k < g_npulse; k++)
+		if(!(s_cand & PM(i)))
+			continue;
+		if(s_pulse & PM(i))
 		{
-			if(g_pulse[k] != g_hitCf1[0])
-			{
-				cf = g_pulse[k];
-				cfCount++;
-			}
-		}
-		if(cfCount == 1)
-		{
-			g_resSel = g_hitSel[0];
-			g_resCf1 = g_hitCf1[0];
-			g_resCf = cf;
-			g_resInv = g_hitInv[0];
-			g_resValid = 1;
-			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-				"PinScan RESULT: SEL%s=%s (idx %i)  CF1=%s (idx %i)  CF=%s (idx %i)  -> 'BL0937_PinScan apply' sets the roles",
-				g_resInv ? "_n" : "", HAL_PIN_GetPinNameAlias(g_resSel), g_resSel,
-				HAL_PIN_GetPinNameAlias(g_resCf1), g_resCf1, HAL_PIN_GetPinNameAlias(g_resCf), g_resCf);
-		}
-		else if(cfCount == 0)
-		{
-			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-				"PinScan: SEL=%s (idx %i), CF1=%s (idx %i) found, but no CF pulses. Connect a load (>=40W) and run again.",
-				HAL_PIN_GetPinNameAlias(g_hitSel[0]), g_hitSel[0], HAL_PIN_GetPinNameAlias(g_hitCf1[0]), g_hitCf1[0]);
+			HAL_PIN_Setup_Input_Pullup(i);
+			Scan_Detach(i);
 		}
 		else
 		{
-			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-				"PinScan: SEL=%s (idx %i), CF1=%s (idx %i); CF is one of the other pulse pins (%i candidates, see log above).",
-				HAL_PIN_GetPinNameAlias(g_hitSel[0]), g_hitSel[0], HAL_PIN_GetPinNameAlias(g_hitCf1[0]), g_hitCf1[0], cfCount);
+			HAL_PIN_Setup_Input_Pulldown(i);
+			if(s_state <= SC_PULL)
+				Scan_Detach(i); // later they are detached already
 		}
 	}
-	else if(g_nhits == 0)
+	s_state = SC_IDLE;
+	BL0937_Init_Pins(); // bring the normal driver back
+}
+
+static void Scan_Stop(void)
+{
+	Scan_ReleaseAll();
+}
+
+// number of HIGH reads of SCAN_READS
+static int Scan_HighReads(int i)
+{
+	int k, n = 0;
+	for(k = 0; k < SCAN_READS; k++)
+		if(HAL_PIN_ReadDigitalInput(i))
+			n++;
+	return n;
+}
+
+static void Scan_Push(uint64_t m, int cf1, uint8_t flags)
+{
+	if(!m || s_sp >= SCAN_STACK)
+		return; // cannot overflow with <= 64 pins
+	s_stack[s_sp].m = m;
+	s_stack[s_sp].cf1 = (int8_t)cf1;
+	s_stack[s_sp].flags = flags;
+	s_sp++;
+}
+
+// group m contains SEL: single pin -> hit, otherwise split into two halves
+static void Scan_Positive(uint64_t m, int cf1, int inv)
+{
+	uint64_t left = 0, rest = m;
+	int n;
+	if(Scan_Count(m) == 1)
 	{
-		buf[0] = 0;
-		for(k = 0; k < g_npulse; k++)
+		int sel = Scan_First(m);
+		LOGI("PinScan: SEL=%s (idx %i) switches CF1=%s (idx %i)%s",
+			PNAME(sel), sel, PNAME(cf1), cf1, inv ? ", inverted" : "");
+		if(s_nhits++ == 0)
 		{
-			j = (int)strlen(buf);
-			snprintf(buf + j, sizeof(buf) - j, "%s(%.1fHz) ", HAL_PIN_GetPinNameAlias(g_pulse[k]), g_pulseHz[k]);
+			s_hitSel = sel;
+			s_hitCf1 = cf1;
+			s_hitInv = inv;
 		}
-		addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-			"PinScan: no SEL found. Pulse pins: %s. SEL may have a role already, be excluded, or the load/mains is missing.",
-			buf);
+		return;
+	}
+	for(n = Scan_Count(m) / 2; n; n--)
+	{
+		uint64_t low = rest & (~rest + 1); // lowest set bit
+		left |= low;
+		rest &= ~low;
+	}
+	Scan_Push(rest, cf1, inv ? F_INV : 0); // right half, tested after the left one
+	Scan_Push(left, cf1, F_LEFT);
+}
+
+static void Scan_Result(void)
+{
+	int i, cf = -1, cfCount = 0;
+
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
+	{
+		if((s_pulse & PM(i)) && i != s_hitCf1)
+		{
+			cf = i;
+			cfCount++;
+		}
+	}
+	if(cfCount == 1)
+	{
+		s_resSel = s_hitSel;
+		s_resCf1 = s_hitCf1;
+		s_resCf = cf;
+		s_resInv = s_hitInv;
+		s_resValid = 1;
+		LOGI("PinScan RESULT: SEL%s=%s (idx %i) CF1=%s (idx %i) CF=%s (idx %i) -> 'BL0937_PinScan apply' sets the roles",
+			s_resInv ? "_n" : "", PNAME(s_resSel), s_resSel, PNAME(s_resCf1), s_resCf1, PNAME(cf), cf);
 	}
 	else
 	{
-		addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-			"PinScan: %i SEL candidates, result is ambiguous. Exclude pins that are not meant (BL0937_PinScan <idx> ...) and run again.",
-			g_nhits);
+		LOGI("PinScan: SEL and CF1 found, but %i CF candidates. %s",
+			cfCount, cfCount ? "See phase 1 log." : "Connect a load (>=40W) and run again.");
 	}
-
-	g_state = SC_IDLE;
-	// bring the normal driver back (interrupts for the configured/default pins)
-	BL0937_Init_Pins();
+	Scan_ReleaseAll();
 }
 
+// all groups tested: confirm a single hit, otherwise report
+static void Scan_Finish(void)
+{
+	if(s_nhits == 1)
+	{
+		Scan_SetGroup(PM(s_hitSel), 1);
+		s_state = SC_CF_HI_SETTLE;
+		return;
+	}
+	if(s_nhits == 0)
+		LOGI("PinScan: no SEL found. SEL may have a role already, be excluded, held by the pull test ('BL0937_PinScan force' skips it), or the load/mains is missing.");
+	else
+		LOGI("PinScan: %i SEL candidates, ambiguous. Exclude pins (BL0937_PinScan <idx> ...) and run again.", s_nhits);
+	Scan_ReleaseAll();
+}
+
+// takes the next group from the stack and drives it HIGH, or finishes the scan
+static void Scan_NextTest(void)
+{
+	while(s_sp > 0)
+	{
+		scEntry_t e = s_stack[--s_sp];
+		if(e.flags & F_KNOWN)
+		{
+			// parent positive and left sibling negative: no test needed
+			Scan_Positive(e.m, e.cf1, (e.flags & F_INV) ? 1 : 0);
+			continue;
+		}
+		s_test = e.m;
+		s_testFlags = e.flags;
+		Scan_SetGroup(s_test, 1);
+		s_state = SC_HI_SETTLE;
+		return;
+	}
+	Scan_Finish();
+}
+
+// end of phase 1: find pulse pins, read the others with pull-up, then switch to pull-down
 static void Scan_EvalPhase1(void)
 {
 	int i;
-	float sec = Scan_Window();
 
-	g_npulse = 0;
-	for(i = 0; i < g_ncand; i++)
+	Scan_Window();
+	s_pulse = s_noisy = 0;
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
-		int p = g_cand[i];
-		float hz = (float)g_snap[p] / sec;
-		if(g_snap[p] >= SCAN_P1_MIN_COUNT && hz < (float)SCAN_P1_MAX_HZ)
+		uint32_t edges = s_last[i]; // counters started at 0 -> total of phase 1
+		if(!(s_cand & PM(i)))
+			continue;
+		s_p1Edges[i] = edges;
+		if(edges >= SCAN_MIN_EDGES && s_rate[i] < SCAN_MAX_DHZ)
 		{
-			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "PinScan phase 1: pulses on %s (idx %i), %.1f Hz",
-				HAL_PIN_GetPinNameAlias(p), p, hz);
-			if(g_npulse < SCAN_MAX_PULSE)
-			{
-				g_pulse[g_npulse] = p;
-				g_pulseHz[g_npulse] = hz;
-				g_npulse++;
-			}
+			s_pulse |= PM(i);
+			LOGI("PinScan phase 1: %s (idx %i) pulses %u.%u Hz", PNAME(i), i,
+				(unsigned)(s_rate[i] / 10), (unsigned)(s_rate[i] % 10));
+			continue;
 		}
-		else if(hz >= (float)SCAN_P1_MAX_HZ)
-		{
-			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "PinScan phase 1: %s (idx %i) is noisy (%.0f Hz), ignored",
-				HAL_PIN_GetPinNameAlias(p), p, hz);
-		}
+		if(edges)
+			s_noisy |= PM(i);
+		s_upHi[i] = (uint8_t)Scan_HighReads(i);
 	}
-
-	if(g_npulse == 0)
+	if(!s_pulse)
 	{
-		addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "PinScan: no pulses found. Mains connected? Load >= 40W? Stopping.");
-		g_nhits = 0;
-		Scan_ReleasePins();
-		g_state = SC_IDLE;
-		BL0937_Init_Pins();
+		LOGI("PinScan: no pulses found. Mains connected? Load >= 40W? Stopping.");
+		Scan_Stop();
 		return;
 	}
-	g_nhits = 0;
-	g_selPos = -1;
-	g_state = SC_P2_NEXT;
+	// pull-down on all non-pulse pins; the interrupt stays to see edges with pull-down
+	Scan_SetGroup(s_cand & ~s_pulse, 0);
+	// reference AFTER the switch: a noisy pin keeps toggling with pull-up until here
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
+		s_pdRef[i] = s_cnt[i];
+	s_state = SC_PULL;
 }
 
-static void Scan_NextSel(void)
+// pull test with pull-down, decides which pins may be driven, builds the test plan
+static void Scan_EvalPull(void)
 {
-	// find next candidate that is not a pulse pin
-	for(;;)
+	uint64_t rest;
+	int i;
+
+	Scan_Window(); // also the settle second for the baseline
+	s_drive = 0;
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
-		int k, isPulse = 0, p;
-		g_selPos++;
-		if(g_selPos >= g_ncand)
-		{
-			Scan_Finish();
-			return;
-		}
-		p = g_cand[g_selPos];
-		for(k = 0; k < g_npulse; k++)
-			if(g_pulse[k] == p)
-				isPulse = 1;
-		if(isPulse)
+		const char *why = 0;
+		uint32_t pdEdges;
+		int pdHi, noisy;
+		if(!(s_cand & PM(i)) || (s_pulse & PM(i)))
 			continue;
-		g_curSel = p;
-		break;
+		pdEdges = s_last[i] - s_pdRef[i];
+		pdHi = Scan_HighReads(i);
+		noisy = (s_noisy & PM(i)) ? 1 : 0;
+		if(pdHi || pdEdges > SCAN_PD_EDGES)
+			why = "not LOW with pull-down (held HIGH or active output)";
+		else if(!noisy && s_upHi[i] == 0)
+			why = "LOW with pull-up too (held LOW)";
+		else if(!noisy && s_upHi[i] < SCAN_READS)
+			why = "unstable with pull-up";
+		if(why || noisy)
+			LOGI("PinScan pull test: %s (idx %i) pull-up %u/%u HIGH %u edges, pull-down %u/%u HIGH %u edges -> %s%s",
+				PNAME(i), i, (unsigned)s_upHi[i], SCAN_READS, (unsigned)s_p1Edges[i],
+				(unsigned)pdHi, SCAN_READS, (unsigned)pdEdges,
+				why ? why : "SEL-like, tested first",
+				why ? (s_force ? ", driven anyway (force)" : ", not driven") : "");
+		if(why && !s_force)
+			continue;
+		s_drive |= PM(i);
 	}
-	HAL_PIN_Setup_Output(g_curSel);
-	HAL_PIN_SetOutputValue(g_curSel, 0);
-	g_state = SC_P2_LO_SETTLE;
+	// from here on only the pulse pins need the interrupt
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
+		if((s_cand & PM(i)) && !(s_pulse & PM(i)))
+			Scan_Detach(i);
+
+	if(!s_drive)
+	{
+		LOGI("PinScan: no pin left that may be driven as SEL. Stopping.");
+		Scan_Stop();
+		return;
+	}
+	// plan: noisy pins one by one first (popped first), then divide and conquer
+	s_sp = 0;
+	s_nhits = 0;
+	rest = s_drive & ~s_noisy;
+	Scan_Push(rest, -1, 0);
+	for(i = PLATFORM_GPIO_MAX - 1; i >= 0; i--)
+		if(s_drive & s_noisy & PM(i))
+			Scan_Push(PM(i), -1, 0);
+	LOGI("PinScan phase 2: %i pins may be driven (%i noisy first), %i pins not driven%s",
+		Scan_Count(s_drive), Scan_Count(s_drive & s_noisy), Scan_Count(s_cand & ~s_pulse & ~s_drive),
+		s_force ? " (force: pull test ignored)" : "");
+	s_state = SC_BASE;
+}
+
+// pulse pin that changed strongly between s_base and s_rate, -1 if none.
+// *inv = 1 if the rate fell with SEL HIGH. Two reacting pins count as an extra hit.
+static int Scan_FindCf1(int *inv)
+{
+	int i, cf1 = -1;
+	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
+	{
+		if(!(s_pulse & PM(i)) || !Scan_Changed(s_base[i], s_rate[i]))
+			continue;
+		if(cf1 >= 0)
+			s_nhits++; // reported as ambiguous
+		cf1 = i;
+		// voltage (high rate) is expected with SEL=HIGH, otherwise SEL is inverted
+		*inv = s_base[i] > s_rate[i];
+	}
+	return cf1;
+}
+
+static void Scan_EvalTest(void)
+{
+	int inv = 0, cf1 = Scan_FindCf1(&inv);
+
+	Scan_SetGroup(s_test, 0); // released to pull-down
+	if(cf1 >= 0)
+	{
+		Scan_Positive(s_test, cf1, inv);
+	}
+	else
+	{
+		memcpy(s_base, s_rate, sizeof(s_base)); // CF1 state unchanged: fresh baseline
+		if((s_testFlags & F_LEFT) && s_sp > 0)
+			s_stack[s_sp - 1].flags |= F_KNOWN; // left half negative -> right half has SEL
+	}
+	Scan_NextTest();
 }
 
 void BL0937Scan_RunEverySecond(void)
 {
-	int k;
-	float sec;
+	int inv = 0;
 
-	switch(g_state)
+	switch(s_state)
 	{
 	case SC_P1:
-		g_ticks++;
-		if(g_ticks >= SCAN_P1_SECONDS)
+		if(++s_ticks >= SCAN_P1_SECONDS)
 			Scan_EvalPhase1();
 		break;
-	case SC_P2_NEXT:
-		Scan_NextSel();
+	case SC_PULL:
+		Scan_EvalPull();
 		break;
-	case SC_P2_LO_SETTLE:
-		Scan_Window(); // discard, SEL has just changed
-		g_state = SC_P2_LO_MEASURE;
-		break;
-	case SC_P2_LO_MEASURE:
-		sec = Scan_Window();
-		for(k = 0; k < g_npulse; k++)
-			g_loHz[k] = (float)g_snap[g_pulse[k]] / sec;
-		HAL_PIN_SetOutputValue(g_curSel, 1);
-		g_state = SC_P2_HI_SETTLE;
-		break;
-	case SC_P2_HI_SETTLE:
+	case SC_BASE:
 		Scan_Window();
-		g_state = SC_P2_HI_MEASURE;
+		memcpy(s_base, s_rate, sizeof(s_base));
+		Scan_NextTest();
 		break;
-	case SC_P2_HI_MEASURE:
-		sec = Scan_Window();
-		for(k = 0; k < g_npulse; k++)
+	case SC_HI_SETTLE:
+	case SC_CF_HI_SETTLE:
+	case SC_CF_LO_SETTLE:
+		Scan_Window(); // discard, SEL has just changed
+		s_state = (scState_t)(s_state + 1);
+		break;
+	case SC_HI_MEAS:
+		Scan_Window();
+		Scan_EvalTest();
+		break;
+	case SC_CF_HI_MEAS:
+		Scan_Window();
+		Scan_SetGroup(PM(s_hitSel), 0);
+		if(Scan_FindCf1(&inv) != s_hitCf1 || inv != s_hitInv || s_nhits != 1)
 		{
-			float lo = g_loHz[k];
-			float hi = (float)g_snap[g_pulse[k]] / sec;
-			float big = lo > hi ? lo : hi;
-			float small = lo > hi ? hi : lo;
-			if(big >= SCAN_CHANGE_MIN_HZ && big > SCAN_CHANGE_RATIO * (small + 1.0f))
-			{
-				addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-					"PinScan phase 2: SEL=%s (idx %i) switches %s (idx %i): LOW %.1f Hz, HIGH %.1f Hz",
-					HAL_PIN_GetPinNameAlias(g_curSel), g_curSel, HAL_PIN_GetPinNameAlias(g_pulse[k]), g_pulse[k], lo, hi);
-				if(g_nhits < SCAN_MAX_PULSE)
-				{
-					g_hitSel[g_nhits] = g_curSel;
-					g_hitCf1[g_nhits] = g_pulse[k];
-					// voltage (high rate) is expected with SEL=HIGH, otherwise the SEL is inverted
-					g_hitInv[g_nhits] = (lo > hi) ? 1 : 0;
-					g_nhits++;
-				}
-			}
+			LOGI("PinScan: confirmation of SEL=%s failed (load changed?). Run again.", PNAME(s_hitSel));
+			Scan_ReleaseAll();
+			break;
 		}
-		// back to a neutral input
-		HAL_PIN_Setup_Input_Pullup(g_curSel);
-		g_state = SC_P2_NEXT;
+		s_state = SC_CF_LO_SETTLE;
+		break;
+	case SC_CF_LO_MEAS:
+		Scan_Window();
+		if(Scan_Changed(s_base[s_hitCf1], s_rate[s_hitCf1]))
+		{
+			LOGI("PinScan: CF1 did not return after releasing SEL=%s (load changed?). Run again.", PNAME(s_hitSel));
+			Scan_ReleaseAll();
+			break;
+		}
+		LOGI("PinScan: SEL=%s confirmed", PNAME(s_hitSel));
+		Scan_Result();
 		break;
 	default:
 		break;
@@ -328,102 +502,93 @@ void BL0937Scan_RunEverySecond(void)
 
 int BL0937Scan_IsActive(void)
 {
-	return g_state != SC_IDLE;
+	return s_state != SC_IDLE;
 }
 
 static void Scan_Start(void)
 {
-	int i;
-	char buf[200];
+	int i, n;
 
-	g_ncand = 0;
+	s_cand = 0;
 	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
-	{
 		if(Scan_IsCandidate(i))
-			g_cand[g_ncand++] = i;
-	}
-	if(g_ncand < 3)
+			s_cand |= PM(i);
+	n = Scan_Count(s_cand);
+	if(n < 3)
 	{
-		addLogAdv(LOG_ERROR, LOG_FEATURE_ENERGYMETER, "PinScan: only %i free pins, need at least 3", g_ncand);
+		addLogAdv(LOG_ERROR, LOG_FEATURE_ENERGYMETER, "PinScan: only %i free pins, need at least 3", n);
 		return;
 	}
-	buf[0] = 0;
-	for(i = 0; i < g_ncand; i++)
-	{
-		int j = (int)strlen(buf);
-		if(j > (int)sizeof(buf) - 12)
-			break;
-		snprintf(buf + j, sizeof(buf) - j, "%s ", HAL_PIN_GetPinNameAlias(g_cand[i]));
-	}
-	addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "PinScan: %i free pins: %s", g_ncand, buf);
-	addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
-		"PinScan: starting, takes about %i s. Keep mains and a load >= 40W connected. Pins without a role are driven!",
-		SCAN_P1_SECONDS + g_ncand * 5);
+	LOGI("PinScan: %i free pins, starting%s. Keep mains and a load >= 40W connected. %s", n,
+		s_force ? " with force" : "",
+		s_force ? "ALL pins without a role and without pulses are driven HIGH!" : "Pins passing the pull test are driven HIGH!");
 
+	memset((void *)s_cnt, 0, sizeof(s_cnt));
+	memset(s_last, 0, sizeof(s_last));
+	s_pulse = 0;
 	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
-		g_cnt[i] = 0;
-	for(i = 0; i < g_ncand; i++)
 	{
-		HAL_PIN_Setup_Input_Pullup(g_cand[i]);
-		HAL_AttachInterrupt(g_cand[i], INTERRUPT_FALLING, Scan_Isr);
+		if(!(s_cand & PM(i)))
+			continue;
+		HAL_PIN_Setup_Input_Pullup(i);
+		HAL_AttachInterrupt(i, INTERRUPT_FALLING, Scan_Isr);
 	}
-	g_stamp = xTaskGetTickCount();
-	g_ticks = 0;
-	g_nhits = 0;
-	g_resValid = 0;
-	g_state = SC_P1;
+	s_stamp = xTaskGetTickCount();
+	s_ticks = 0;
+	s_resValid = 0;
+	s_state = SC_P1;
 }
 
 static commandResult_t CMD_PinScan(const void *context, const char *cmd, const char *args, int cmdFlags)
 {
-	if(args != 0 && strncmp(args, "stop", 4) == 0)
+	const char *s = args ? args : "";
+
+	while(*s == ' ')
+		s++;
+	if(!strncmp(s, "stop", 4))
 	{
-		if(g_state != SC_IDLE)
+		if(s_state != SC_IDLE)
 		{
-			Scan_ReleasePins();
-			g_state = SC_IDLE;
-			BL0937_Init_Pins();
-			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "PinScan: stopped");
+			Scan_Stop();
+			LOGI("PinScan: stopped");
 		}
 		return CMD_RES_OK;
 	}
-	if(args != 0 && strncmp(args, "apply", 5) == 0)
+	if(!strncmp(s, "apply", 5))
 	{
-		if(!g_resValid)
+		if(!s_resValid)
 		{
 			addLogAdv(LOG_ERROR, LOG_FEATURE_ENERGYMETER, "PinScan: no unambiguous result to apply");
 			return CMD_RES_ERROR;
 		}
-		PIN_SetPinRoleForPinIndex(g_resSel, g_resInv ? IOR_BL0937_SEL_n : IOR_BL0937_SEL);
-		PIN_SetPinRoleForPinIndex(g_resCf1, IOR_BL0937_CF1);
-		PIN_SetPinRoleForPinIndex(g_resCf, IOR_BL0937_CF);
+		PIN_SetPinRoleForPinIndex(s_resSel, s_resInv ? IOR_BL0937_SEL_n : IOR_BL0937_SEL);
+		PIN_SetPinRoleForPinIndex(s_resCf1, IOR_BL0937_CF1);
+		PIN_SetPinRoleForPinIndex(s_resCf, IOR_BL0937_CF);
 		CFG_Save_SetupTimer();
-		addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "PinScan: roles set and saved. Check voltage/current/power, then calibrate.");
+		BL0937_Init_Pins(); // use the new roles right away
+		LOGI("PinScan: roles set and saved. Check voltage/current/power, then calibrate.");
 		return CMD_RES_OK;
 	}
-	if(g_state != SC_IDLE)
+	if(s_state != SC_IDLE)
 	{
 		addLogAdv(LOG_ERROR, LOG_FEATURE_ENERGYMETER, "PinScan: already running ('BL0937_PinScan stop' aborts)");
 		return CMD_RES_ERROR;
 	}
-	// optional: list of pin indexes to exclude
-	g_excl = 0;
-	if(args != 0)
+	// optional: 'force' and a list of pin indexes to exclude
+	s_force = strstr(s, "force") != NULL;
+	s_excl = 0;
+	while(*s)
 	{
-		const char *s = args;
-		while(*s)
+		char *end;
+		long v = strtol(s, &end, 10);
+		if(end == s)
 		{
-			char *end;
-			long v = strtol(s, &end, 10);
-			if(end == s)
-			{
-				s++;
-				continue;
-			}
-			if(v >= 0 && v < 64)
-				g_excl |= ((uint64_t)1 << v);
-			s = end;
+			s++;
+			continue;
 		}
+		if(v >= 0 && v < PLATFORM_GPIO_MAX)
+			s_excl |= PM(v);
+		s = end;
 	}
 	Scan_Start();
 	return CMD_RES_OK;
@@ -431,12 +596,13 @@ static commandResult_t CMD_PinScan(const void *context, const char *cmd, const c
 
 void BL0937Scan_Init(void)
 {
-	//cmddetail:{"name":"BL0937_PinScan","args":"[stop|apply|ExcludedPinIndexes...]",
-	//cmddetail:"descr":"Searches free pins for BL0937 CF, CF1 and SEL (needs mains and a load >= 40W). 'apply' sets the roles found, 'stop' aborts. Pins with a role are not touched, numbers are pin indexes to exclude too.",
+	//cmddetail:{"name":"BL0937_PinScan","args":"[stop|apply|force] [ExcludedPinIndexes...]",
+	//cmddetail:"descr":"Searches free pins for BL0937 CF, CF1 and SEL (needs mains and a load >= 40W). Pins with a role, pulse pins and pins held by an output (pull test) are never driven; 'force' skips the pull test. 'apply' sets the roles found, 'stop' aborts. Numbers are pin indexes to exclude.",
 	//cmddetail:"fn":"CMD_PinScan","file":"driver/drv_bl0937_scan.c","requires":"",
-	//cmddetail:"examples":"BL0937_PinScan<br>BL0937_PinScan 2 3<br>BL0937_PinScan apply"}
+	//cmddetail:"examples":"BL0937_PinScan<br>BL0937_PinScan 2 3<br>BL0937_PinScan force<br>BL0937_PinScan apply"}
 	CMD_RegisterCommand("BL0937_PinScan", CMD_PinScan, NULL);
 }
 
 // close ENABLE_DRIVER_BL0937
 #endif
+
