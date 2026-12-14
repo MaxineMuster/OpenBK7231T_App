@@ -3,10 +3,11 @@
 // Phase 1 (5 s):  all free pins (role == None) are inputs with pull-up and interrupt.
 //                 Pins with regular pulses are CF / CF1 (never driven).
 //                 Pins with other edges are "noisy": an open SEL input (internal pull-down
-//                 in the BL0937 against the MCU pull-up) floats in the switching range.
+//                 in the BL0937 against the MCU pull-up) sits near the switching threshold.
 // Pull test (1 s): every other pin is read with pull-up and then with pull-down.
-//                 Only pins that follow the pulls (or are noisy with pull-up and LOW with
-//                 pull-down) may be driven. Pins held by an output are never driven.
+//                 Silent pins must follow the pulls. Noisy pins must read LOW with pull-down
+//                 and their edge rate must drop strongly: a weakly held input calms down,
+//                 an active output does not care about the internal pull.
 //                 'force' skips this check (behaviour of the first version).
 // Baseline (1 s): CF1 rate with all candidates at pull-down (= SEL LOW, not driven).
 // Phase 2:        a group of candidates is driven HIGH (the only time pins are driven),
@@ -40,7 +41,8 @@
 #define SCAN_CHG_MIN_DHZ  50      // CF1 must reach at least 5 Hz in one SEL state
 #define SCAN_CHG_RATIO    3       // and be at least this much higher than in the other
 #define SCAN_READS        32      // digital reads per pin and pull state
-#define SCAN_PD_EDGES     2       // max. edges with pull-down (switching edge allowed)
+#define SCAN_PD_EDGES     2       // edges with pull-down that are always accepted (switching)
+#define SCAN_NOISE_DROP   8       // noisy pin: rate with pull-down must be this much lower
 #define SCAN_STACK        80      // 64 noisy singles + split depth
 
 #define PM(i)     ((uint64_t)1 << (i))
@@ -50,6 +52,7 @@
 
 #define LOGI(...) addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, __VA_ARGS__)
 #define PNAME(p)  HAL_PIN_GetPinNameAlias(p)
+#define HZ(r)     (unsigned)((r) / 10), (unsigned)((r) % 10)
 
 typedef enum {
 	SC_IDLE = 0, SC_P1, SC_PULL, SC_BASE,
@@ -62,11 +65,11 @@ static volatile uint32_t s_cnt[PLATFORM_GPIO_MAX]; // free running, written by t
 static uint32_t s_last[PLATFORM_GPIO_MAX];         // counter value at window start
 static uint32_t s_rate[PLATFORM_GPIO_MAX];         // rate of the last window, 0.1 Hz
 static uint32_t s_base[PLATFORM_GPIO_MAX];         // rate with all candidates at pull-down
-static uint32_t s_p1Edges[PLATFORM_GPIO_MAX];      // edges in phase 1 (pull-up)
+static uint32_t s_p1Rate[PLATFORM_GPIO_MAX];       // rate in phase 1 (pull-up), 0.1 Hz
 static uint32_t s_pdRef[PLATFORM_GPIO_MAX];        // counter right after switching to pull-down
 static uint8_t s_upHi[PLATFORM_GPIO_MAX];          // HIGH reads of SCAN_READS with pull-up
 static scState_t s_state = SC_IDLE;
-static portTickType s_stamp;
+static portTickType s_stamp, s_pdStamp;
 static int s_ticks;
 static int s_force;
 static uint64_t s_excl, s_cand, s_pulse, s_noisy, s_drive, s_test;
@@ -143,13 +146,7 @@ static int Scan_Changed(uint32_t a, uint32_t b)
 
 static void Scan_Detach(int i)
 {
-#if PLATFORM_LN882H || PLATFORM_LN8825
-	// HAL_DetachInterrupt() there only clears the handler and not the pending IRQ flag,
-	// so a harmless handler stays attached instead
-	HAL_AttachInterrupt(i, INTERRUPT_FALLING, Scan_NoopIsr);
-#else
 	HAL_DetachInterrupt(i);
-#endif
 }
 
 // HIGH = driven, otherwise released to pull-down (= SEL LOW without driving)
@@ -317,19 +314,18 @@ static void Scan_EvalPhase1(void)
 {
 	int i;
 
-	Scan_Window();
+	Scan_Window(); // s_rate[] = rates over the whole phase 1
 	s_pulse = s_noisy = 0;
 	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
 		uint32_t edges = s_last[i]; // counters started at 0 -> total of phase 1
 		if(!(s_cand & PM(i)))
 			continue;
-		s_p1Edges[i] = edges;
+		s_p1Rate[i] = s_rate[i];
 		if(edges >= SCAN_MIN_EDGES && s_rate[i] < SCAN_MAX_DHZ)
 		{
 			s_pulse |= PM(i);
-			LOGI("PinScan phase 1: %s (idx %i) pulses %u.%u Hz", PNAME(i), i,
-				(unsigned)(s_rate[i] / 10), (unsigned)(s_rate[i] % 10));
+			LOGI("PinScan phase 1: %s (idx %i) pulses %u.%u Hz", PNAME(i), i, HZ(s_rate[i]));
 			continue;
 		}
 		if(edges)
@@ -347,6 +343,7 @@ static void Scan_EvalPhase1(void)
 	// reference AFTER the switch: a noisy pin keeps toggling with pull-up until here
 	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 		s_pdRef[i] = s_cnt[i];
+	s_pdStamp = xTaskGetTickCount();
 	s_state = SC_PULL;
 }
 
@@ -354,30 +351,42 @@ static void Scan_EvalPhase1(void)
 static void Scan_EvalPull(void)
 {
 	uint64_t rest;
+	uint32_t ms = (uint32_t)(xTaskGetTickCount() - s_pdStamp) * portTICK_PERIOD_MS;
 	int i;
 
 	Scan_Window(); // also the settle second for the baseline
+	if(ms < 100)
+		ms = 100;
 	s_drive = 0;
 	for(i = 0; i < PLATFORM_GPIO_MAX; i++)
 	{
 		const char *why = 0;
-		uint32_t pdEdges;
+		uint32_t pdEdges, pdRate;
 		int pdHi, noisy;
 		if(!(s_cand & PM(i)) || (s_pulse & PM(i)))
 			continue;
 		pdEdges = s_last[i] - s_pdRef[i];
+		pdRate = (uint32_t)((uint64_t)pdEdges * 10000u / ms);
 		pdHi = Scan_HighReads(i);
 		noisy = (s_noisy & PM(i)) ? 1 : 0;
-		if(pdHi || pdEdges > SCAN_PD_EDGES)
-			why = "not LOW with pull-down (held HIGH or active output)";
-		else if(!noisy && s_upHi[i] == 0)
+		if(pdHi)
+			why = "HIGH with pull-down (held HIGH or active output)";
+		else if(noisy)
+		{
+			// a weakly held input calms down with pull-down, an active output does not
+			if(pdEdges > SCAN_PD_EDGES && (uint64_t)pdRate * SCAN_NOISE_DROP > s_p1Rate[i])
+				why = "noise not reduced by pull-down (active output)";
+		}
+		else if(pdEdges > SCAN_PD_EDGES)
+			why = "edges with pull-down only (active output)";
+		else if(s_upHi[i] == 0)
 			why = "LOW with pull-up too (held LOW)";
-		else if(!noisy && s_upHi[i] < SCAN_READS)
+		else if(s_upHi[i] < SCAN_READS)
 			why = "unstable with pull-up";
 		if(why || noisy)
-			LOGI("PinScan pull test: %s (idx %i) pull-up %u/%u HIGH %u edges, pull-down %u/%u HIGH %u edges -> %s%s",
-				PNAME(i), i, (unsigned)s_upHi[i], SCAN_READS, (unsigned)s_p1Edges[i],
-				(unsigned)pdHi, SCAN_READS, (unsigned)pdEdges,
+			LOGI("PinScan pull test: %s (idx %i) pull-up %u/%u HIGH %u.%u Hz, pull-down %u/%u HIGH %u.%u Hz -> %s%s",
+				PNAME(i), i, (unsigned)s_upHi[i], SCAN_READS, HZ(s_p1Rate[i]),
+				(unsigned)pdHi, SCAN_READS, HZ(pdRate),
 				why ? why : "SEL-like, tested first",
 				why ? (s_force ? ", driven anyway (force)" : ", not driven") : "");
 		if(why && !s_force)
