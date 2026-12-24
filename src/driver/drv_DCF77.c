@@ -66,7 +66,7 @@
  * Code size: all detailed log messages are only compiled with DCF77_DEBUG 1.
  */
 
-//#define DCF77_DEBUG 1
+#define DCF77_DEBUG 1
 #ifndef DCF77_DEBUG
 #define DCF77_DEBUG 0
 #endif
